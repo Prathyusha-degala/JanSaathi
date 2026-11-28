@@ -1,0 +1,10 @@
+
+services:
+  jansaathi:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: jansaathi-app
+    ports:
+      - "8080:80"
+    restart: unless-stopped
