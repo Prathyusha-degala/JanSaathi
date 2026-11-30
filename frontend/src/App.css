@@ -641,3 +641,25 @@ footer > span {
     grid-template-columns: 1fr 1fr;
   }
 }
+
+
+/* Optional supporting-photo upload */
+.evidence-upload {
+  margin-top: 22px;
+  padding: 18px;
+  border: 1px solid #dce9dc;
+  border-radius: 14px;
+  background: #f8fbf6;
+}
+.evidence-upload .field-label span { color: #829087; font-weight: 500; }
+.evidence-upload > p { margin: 7px 0 12px; color: #718178; font-size: 12px; line-height: 1.6; }
+.evidence-upload input[type="file"] { width: 100%; padding: 11px; border: 1px dashed #b9cfbf; border-radius: 9px; background: #fff; color: #52665b; font-size: 13px; }
+.evidence-error { color: #a13f35 !important; font-weight: 600; }
+.evidence-note { margin-bottom: 0 !important; font-size: 11px !important; }
+.evidence-preview-list { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 13px; }
+.evidence-preview-item, .saved-evidence a { display: flex; flex-direction: column; gap: 6px; width: 125px; color: #426354; font-size: 11px; overflow-wrap: anywhere; text-decoration: none; }
+.evidence-preview-item img, .saved-evidence img { width: 125px; height: 90px; object-fit: cover; border: 1px solid #dce9dc; border-radius: 9px; background: #fff; }
+.evidence-preview-item button { align-self: flex-start; padding: 5px 8px; border: 1px solid #d7e5d8; border-radius: 6px; background: #fff; color: #8b5147; cursor: pointer; font-size: 11px; }
+.saved-evidence { margin-top: 14px; }
+.saved-evidence > strong { display: block; margin-bottom: 8px; color: #315a4a; }
+.dashboard-evidence-link { display: block; margin: 3px 0; color: #176c58; text-decoration: underline; }

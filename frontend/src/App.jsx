@@ -43,7 +43,96 @@ function guessCategory(text) {
   return 'Other'
 }
 
-function makeComplaint(description, location, source, category) {
+
+// Free, on-device text extraction. This uses transparent patterns rather than a paid AI API.
+// It can identify common civic keywords and common English location phrases.
+// Citizens must review the extracted location before saving.
+function extractComplaintDetails(text) {
+  const value = (text || '').replace(/\s+/g, ' ').trim()
+  const lower = value.toLowerCase()
+  const category = guessCategory(value)
+
+  const durationMatch = value.match(/\b(?:for|since)\s+(?:the\s+)?(\d+\s+(?:day|days|week|weeks|month|months|year|years)|two\s+weeks|three\s+days|a\s+week|several\s+days)\b/i)
+  const duration = durationMatch ? durationMatch[1] : ''
+
+  // Normalize common speech-to-text spellings of place names. These are
+  // suggestions only; the citizen can review and correct them before saving.
+  const cityAliases = [
+    { name: 'Visakhapatnam', pattern: /\b(?:visakhapatnam|vishakhapatnam|vishaka\s*patnam|vishaka\s*pathnam|vishaka\s*patnam|visaka\s*patnam|vizag)\b/i },
+    { name: 'Hyderabad', pattern: /\bhyderabad\b/i },
+    { name: 'Bengaluru', pattern: /\b(?:bengaluru|bangalore)\b/i },
+    { name: 'Chennai', pattern: /\bchennai\b/i },
+    { name: 'Mumbai', pattern: /\bmumbai\b/i },
+    { name: 'Delhi', pattern: /\bdelhi\b/i },
+    { name: 'Vijayawada', pattern: /\bvijayawada\b/i },
+    { name: 'Tirupati', pattern: /\btirupati\b/i },
+    { name: 'Guntur', pattern: /\bguntur\b/i },
+    { name: 'Warangal', pattern: /\bwarangal\b/i },
+  ]
+  const detectedCity = cityAliases.find(({ pattern }) => pattern.test(value))
+  const city = detectedCity ? detectedCity.name : ''
+
+  // Normalize common ASR variants such as "raitu Bazaar" to Rythu Bazaar.
+  const landmarkAliases = [
+    { name: 'Rythu Bazaar', pattern: /\b(?:rythu|raitu|raithu|raituu)\s*(?:bazaar|bazar|bajar)\b/i },
+    { name: 'Bus Stop', pattern: /\bbus\s*stop\b/i },
+    { name: 'Railway Station', pattern: /\brailway\s*station\b/i },
+    { name: 'Metro Station', pattern: /\bmetro\s*station\b/i },
+    { name: 'Government Hospital', pattern: /\b(?:government|govt)\s+hospital\b/i },
+  ]
+  let landmark = ''
+  const nearMatch = value.match(/\b(?:near|beside|opposite|next\s+to)\s+(?:the\s+)?([^,.!?]+?)(?=\s+(?:in|for|since|it|there)\s+|[,.!?]|$)/i)
+  if (nearMatch) {
+    const spokenLandmark = nearMatch[1].trim().replace(/^the\s+/i, '')
+    const alias = landmarkAliases.find(({ pattern }) => pattern.test(spokenLandmark))
+    landmark = alias ? alias.name : spokenLandmark
+  } else {
+    const alias = landmarkAliases.find(({ pattern }) => pattern.test(value))
+    landmark = alias ? alias.name : ''
+  }
+
+  // Detect common road names even when speech recognition changes capitalization.
+  const streetPatterns = [
+    /\b(?:on|at)\s+((?:MVP|MG|NH|SH|RTC|Beach|Main|Church|Temple|Market|Station|Double)?\s*(?:[A-Z][\w.'-]*\s+){0,4}(?:Road|Rd|Street|St|Lane|Cross|Nagar|Colony|Layout|Circle|Junction|Avenue|Highway))\b/i,
+  ]
+  let street = ''
+  for (const pattern of streetPatterns) {
+    const match = value.match(pattern)
+    if (match && match[1]) {
+      street = match[1].trim().replace(/[,.!?]+$/, '')
+      break
+    }
+  }
+
+  const locationParts = []
+  if (street) locationParts.push(street)
+  if (landmark && !locationParts.some((part) => part.toLowerCase() === landmark.toLowerCase())) {
+    locationParts.push(`near ${landmark}`)
+  }
+  if (city && !locationParts.some((part) => part.toLowerCase().includes(city.toLowerCase()))) {
+    locationParts.push(city)
+  }
+
+  const issue = category === 'Road damage' ? 'Road damage / pothole'
+    : category === 'Garbage' ? 'Garbage / waste'
+    : category === 'Water leakage' ? 'Water leakage'
+    : category === 'Streetlights' ? 'Streetlight issue'
+    : 'Other civic issue'
+
+  return {
+    category,
+    issue,
+    street,
+    landmark,
+    city,
+    location: locationParts.join(', '),
+    duration,
+    description: value,
+    needsLocation: locationParts.length === 0
+  }
+}
+
+function makeComplaint(description, location, source, category, evidence = []) {
   return {
     reference: `JAN-${Date.now().toString().slice(-7)}`,
     category: category || guessCategory(description),
@@ -52,6 +141,7 @@ function makeComplaint(description, location, source, category) {
     source,
     date: new Date().toLocaleString(),
     status: 'Received',
+    evidence,
   }
 }
 
@@ -62,9 +152,14 @@ function App() {
   // Website form
   const [category, setCategory] = useState('road')
   const [language, setLanguage] = useState('en-IN')
+  const [speechCapability, setSpeechCapability] = useState('checking')
   const [description, setDescription] = useState('')
   const [location, setLocation] = useState('')
+  const [evidenceFiles, setEvidenceFiles] = useState([])
+  const [evidenceError, setEvidenceError] = useState('')
+  const [extractedDetails, setExtractedDetails] = useState(null)
   const [otherCategory, setOtherCategory] = useState('')
+  const lastAutoLocationRef = useRef('')
   const [message, setMessage] = useState('')
   const [listening, setListening] = useState(false)
   const [submitted, setSubmitted] = useState(null)
@@ -82,6 +177,38 @@ function App() {
   const chatRecognitionRef = useRef(null)
   const chatInputRef = useRef(null)
   const chatAutoScrollRef = useRef(false)
+
+  // Speech recognition is supplied by the browser/device in this frontend-only build.
+  // A supported API does not guarantee that every selected language is installed.
+  useEffect(() => {
+    const supported = typeof window !== 'undefined' &&
+      Boolean(window.SpeechRecognition || window.webkitSpeechRecognition)
+    setSpeechCapability(supported ? 'available' : 'unavailable')
+  }, [])
+
+  // Automatically organise the recognised/typed complaint into suggested fields.
+  useEffect(() => {
+    if (!description.trim()) {
+      setExtractedDetails(null)
+      if (location === lastAutoLocationRef.current) {
+        setLocation('')
+        lastAutoLocationRef.current = ''
+      }
+      return
+    }
+    const details = extractComplaintDetails(description)
+    setExtractedDetails(details)
+    if (details.category !== 'Other' && category === 'road') setCategory(
+      details.category === 'Road damage' ? 'road' :
+      details.category === 'Garbage' ? 'garbage' :
+      details.category === 'Water leakage' ? 'water' :
+      details.category === 'Streetlights' ? 'streetlight' : 'other'
+    )
+    if (details.location && (!location || location === lastAutoLocationRef.current)) {
+      setLocation(details.location)
+      lastAutoLocationRef.current = details.location
+    }
+  }, [description])
 
   // While WhatsApp voice input is active, keep the newest recognised words
   // visible at the right-hand end of the single-line message field.
@@ -114,7 +241,7 @@ function App() {
       window.SpeechRecognition || window.webkitSpeechRecognition
 
     if (!SpeechRecognition) {
-      const text = 'Live voice input is not supported in this browser. Please type your message or try Chrome.'
+      const text = 'This browser does not provide speech recognition. Please type your message or try a supported version of Chrome or Safari.'
       if (isChat) setChatVoiceMessage(text)
       else setMessage(text)
       return
@@ -220,7 +347,9 @@ function App() {
     recognition.onerror = (event) => {
       const messages = {
         'not-allowed': 'Microphone permission is blocked. Allow microphone access for this site in your browser settings.',
-        'service-not-allowed': 'The browser speech service is unavailable. Check your browser permissions or try Chrome.',
+        'service-not-allowed': 'The browser speech service is unavailable. Check your browser permissions or try another supported browser.',
+        'language-not-supported': `This browser speech service does not support ${language}. Choose another language or type your message.`,
+        'language-unavailable': `Speech recognition for ${language} is not available on this device. Try another language or type your message.`,
         'audio-capture': 'No microphone was detected. Check that your microphone is connected and selected.',
         'no-speech': 'I could not hear speech. Check your microphone, tap once and speak.',
         network: 'Speech recognition could not connect. Check your internet connection and try again.',
@@ -290,6 +419,39 @@ function App() {
     })
   }
 
+  function handleEvidenceChange(event) {
+    const files = Array.from(event.target.files || [])
+    setEvidenceError('')
+    if (files.length > 2) {
+      setEvidenceError('Please select no more than 2 photos.')
+      event.target.value = ''
+      return
+    }
+    const allowedTypes = ['image/jpeg', 'image/png', 'image/webp']
+    const tooLarge = files.find((file) => file.size > 750 * 1024)
+    const invalidType = files.find((file) => !allowedTypes.includes(file.type))
+    if (invalidType) {
+      setEvidenceError('Please upload JPG, PNG or WEBP image files only.')
+      event.target.value = ''
+      return
+    }
+    if (tooLarge) {
+      setEvidenceError('Each photo must be 750 KB or smaller for this browser-only demo.')
+      event.target.value = ''
+      return
+    }
+    Promise.all(files.map((file) => new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve({ name: file.name, type: file.type, dataUrl: reader.result })
+      reader.onerror = () => reject(new Error(`Could not read ${file.name}`))
+      reader.readAsDataURL(file)
+    }))).then(setEvidenceFiles).catch(() => setEvidenceError('A photo could not be read. Please try another file.'))
+  }
+
+  function removeEvidence(index) {
+    setEvidenceFiles((current) => current.filter((_, fileIndex) => fileIndex !== index))
+  }
+
   function submitWebsite(event) {
     event.preventDefault()
     if (!description.trim() || !location.trim()) {
@@ -306,7 +468,8 @@ function App() {
       description.trim(),
       location.trim(),
       'Website',
-      category === 'other' ? `Other: ${otherCategory.trim()}` : selected.name
+      category === 'other' ? `Other: ${otherCategory.trim()}` : selected.name,
+      evidenceFiles
     )
     saveComplaint(newComplaint)
     setSubmitted(newComplaint)
@@ -325,17 +488,26 @@ function App() {
       return
     }
 
-    const detected = guessCategory(text)
+    const details = extractComplaintDetails(text)
+    const detected = details.category
     const newPending = {
       description: text,
-      location: '',
+      location: details.location,
       category: detected,
+      details,
     }
     setPending(newPending)
-    setChat((old) => [...old, {
-      from: 'bot',
-      text: `I understood this as: ${detected}. Please enter the area or nearby landmark where this happened.`,
-    }])
+    if (details.location) {
+      setChat((old) => [...old, {
+        from: 'bot',
+        text: `I identified this as ${detected}. I also detected this location: ${details.location}.\n\nPlease review the details and confirm. You can correct the location in your next message if needed.`,
+      }])
+    } else {
+      setChat((old) => [...old, {
+        from: 'bot',
+        text: `I understood this as: ${detected}, but could not confidently identify the street or landmark. Please tell me the location so I don't guess.`,
+      }])
+    }
   }
 
   function sendChatLocation() {
@@ -377,6 +549,10 @@ function App() {
     setSubmitted(null)
     setDescription('')
     setLocation('')
+    setEvidenceFiles([])
+    setEvidenceError('')
+    lastAutoLocationRef.current = ''
+    setExtractedDetails(null)
     setOtherCategory('')
     setCategory('road')
     setMessage('')
@@ -452,6 +628,14 @@ function App() {
                   <p><strong>Category:</strong> {submitted.category}</p>
                   <p><strong>Location:</strong> {submitted.location}</p>
                   <p><strong>Description:</strong> {submitted.description}</p>
+                  {submitted.evidence?.length > 0 && (
+                    <div className="saved-evidence">
+                      <strong>Supporting photos ({submitted.evidence.length})</strong>
+                      <div className="evidence-preview-list">
+                        {submitted.evidence.map((file, index) => <a key={`${file.name}-${index}`} href={file.dataUrl} target="_blank" rel="noreferrer"><img src={file.dataUrl} alt={file.name} /><span>{file.name}</span></a>)}
+                      </div>
+                    </div>
+                  )}
                 </div>
                 <button className="submit-button" onClick={resetWebsite}>Report another issue</button>
                 <button className="submit-button" onClick={() => setPage('dashboard')}>View dashboard</button>
@@ -483,12 +667,41 @@ function App() {
                     <option value="en-IN">English</option>
                     {languages.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
                   </select>
+                  <div role="status" aria-live="polite" style={{ margin: '-7px 0 16px', padding: '11px 13px', borderRadius: 8, background: '#f5f8f2', color: '#63756a', fontSize: 12, lineHeight: 1.6 }}>
+                    {speechCapability === 'checking'
+                      ? 'Checking browser voice-input support…'
+                      : speechCapability === 'available'
+                        ? `Browser voice input is available. Selected language: ${language === 'en-IN' ? 'English' : languages.find(([code]) => code === language)?.[1] || language}. Actual language availability and accuracy depend on your browser and device.`
+                        : 'Voice input is not available in this browser. You can still type your complaint.'}
+                    <br />Speech recognition is provided by your browser and varies by device and language. JanSaathi then uses free, rule-based text extraction in your browser to suggest the issue category, street, landmark, city and duration. Please verify suggested details before submitting.
+                  </div>
                   <button type="button" className={`mic-button ${listening ? 'listening' : ''}`} onClick={() => listening ? stopRecognition('website') : startRecognition('website')}>
                     <span>{listening ? '■' : '🎙️'}</span>{listening ? 'Stop listening' : 'Tap to speak'}
                   </button>
-                  <textarea rows="4" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="For example: There is a large pothole near the bus stop." />
+                  <textarea rows="4" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="For example: There is a large pothole on MVP Double Road near Rythu Bazaar in Visakhapatnam." />
+                  {extractedDetails && (
+                    <div className="extraction-card" aria-live="polite">
+                      <div className="extraction-heading">✨ JanSaathi understood your complaint</div>
+                      <div className="extraction-grid">
+                        <div><small>ISSUE CATEGORY</small><strong>{extractedDetails.issue}</strong></div>
+                        <div><small>STREET / ROAD</small><strong>{extractedDetails.street || 'Not detected yet'}</strong></div>
+                        <div><small>LANDMARK</small><strong>{extractedDetails.landmark || 'Not detected yet'}</strong></div>
+                        <div><small>CITY</small><strong>{extractedDetails.city || 'Not detected yet'}</strong></div>
+                        <div><small>DURATION</small><strong>{extractedDetails.duration || 'Not mentioned'}</strong></div>
+                      </div>
+                      <p>These are suggestions extracted from your words. Please verify the location before saving.</p>
+                    </div>
+                  )}
                   <div className="location-label"><label className="field-label">3. Where is the issue?</label></div>
                   <input value={location} onChange={(e) => setLocation(e.target.value)} placeholder="Enter area, street or nearby landmark" />
+                  <div className="evidence-upload">
+                    <label className="field-label" htmlFor="evidence-upload">4. Add supporting photos <span>(optional)</span></label>
+                    <p>Photos can help explain the issue. You can add up to 2 JPG, PNG or WEBP images, maximum 750 KB each.</p>
+                    <input id="evidence-upload" type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={handleEvidenceChange} />
+                    {evidenceError && <p className="evidence-error" role="alert">{evidenceError}</p>}
+                    {evidenceFiles.length > 0 && <div className="evidence-preview-list">{evidenceFiles.map((file, index) => <div className="evidence-preview-item" key={`${file.name}-${index}`}><img src={file.dataUrl} alt={file.name} /><span>{file.name}</span><button type="button" onClick={() => removeEvidence(index)} aria-label={`Remove ${file.name}`}>Remove</button></div>)}</div>}
+                    <p className="evidence-note">Prototype only: selected photos are stored in this browser with the demo complaint. They are not uploaded to a municipal authority.</p>
+                  </div>
                   {message && <p className="status-message">{message}</p>}
                   <button className="submit-button" type="submit">Review and record complaint →</button>
                   <p className="privacy-note">Prototype mode: records are saved locally in this browser and are not submitted to a government portal.</p>
@@ -589,14 +802,18 @@ function App() {
             <div style={{ overflowX: 'auto', background: 'white', border: '1px solid #e5ebe2', borderRadius: 14 }}>
               <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: 13 }}>
                 <thead style={{ background: '#eff6ed', color: '#315a4a' }}>
-                  <tr>{['Reference', 'Source', 'Category', 'Description', 'Location', 'Status'].map((heading) => <th key={heading} style={{ padding: 13 }}>{heading}</th>)}</tr>
+                  <tr>{['Reference', 'Source', 'Category', 'Description', 'Location', 'Evidence', 'Status'].map((heading) => <th key={heading} style={{ padding: 13 }}>{heading}</th>)}</tr>
                 </thead>
                 <tbody>
                   {complaints.map((c) => (
                     <tr key={c.reference} style={{ borderTop: '1px solid #edf0e9' }}>
-                      {[c.reference, c.source, c.category, c.description, c.location, c.status].map((value, i) => (
+                      {[c.reference, c.source, c.category, c.description, c.location].map((value, i) => (
                         <td key={i} style={{ padding: 13, minWidth: 110, maxWidth: 260, color: '#52665b' }}>{value}</td>
                       ))}
+                      <td style={{ padding: 13, minWidth: 100, color: '#52665b' }}>
+                        {c.evidence?.length ? c.evidence.map((file, index) => <a key={index} className="dashboard-evidence-link" href={file.dataUrl} target="_blank" rel="noreferrer">Photo {index + 1}</a>) : '—'}
+                      </td>
+                      <td style={{ padding: 13, minWidth: 100, color: '#52665b' }}>{c.status}</td>
                     </tr>
                   ))}
                 </tbody>
